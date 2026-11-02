@@ -8,6 +8,7 @@ IMAGE="opencode-tools:latest"
 ENVFILE="$HOME/.local/share/opencode-sandbox/config.env"
 AGENTS="$HOME/.config/opencode/agents"
 SANDBOX_CONFIG="$HOME/.config/opencode-sandbox"
+SANDBOX_AGENTS="$HOME/.config/opencode-sandbox/agents"
 PORT=50001
 NO_MOUNT=false
 SHELL_MODE=false
@@ -32,13 +33,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
     else
       echo "Error: --port requires a port number"
-      echo "Usage: $0 [--no-mount|-n] [--shell|-s] [--port|-p PORT]"
       exit 1
     fi
     ;;
   *)
     echo "Unknown argument: $1"
-    echo "Usage: $0 [--no-mount|-n] [--shell|-s] [--port|-p PORT]"
     exit 1
     ;;
   esac
@@ -60,12 +59,25 @@ set -a
 . "$ENVFILE"
 set +a
 
+# Create sandbox agents directory and merge with main agents and project agents
+mkdir -p "$SANDBOX_AGENTS"
+
+# Copy agents from main directory to sandbox directory
+if [ -d "$AGENTS" ]; then
+  cp -r "$AGENTS"/* "$SANDBOX_AGENTS"/ 2>/dev/null || true
+fi
+
+# Copy agents from current working directory (./agents) if it exists
+if [ -d "$PROJECT_DIR/agents" ]; then
+  cp -r "$PROJECT_DIR/agents"/* "$SANDBOX_AGENTS"/ 2>/dev/null || true
+fi
+
 # Build the mount arguments
 MOUNT_ARGS=()
 if [ "$NO_MOUNT" = false ]; then
   MOUNT_ARGS+=(--mount-dir "$PROJECT_DIR":/opencode/workspace)
 fi
-MOUNT_ARGS+=(--mount-dir "$AGENTS":/root/.config/opencode/agents:ro)
+MOUNT_ARGS+=(--mount-dir "$SANDBOX_AGENTS":/root/.config/opencode/agents:ro)
 MOUNT_ARGS+=(--mount-dir "$SANDBOX_CONFIG":/opencode/config:ro)
 
 # Mount OpenCode v2 session directory for session persistence
@@ -76,46 +88,15 @@ SESSION_DIR="$HOME/.local/share/opencode-sandbox/sessions/$FULL_PATH"
 mkdir -p "$SESSION_DIR"
 MOUNT_ARGS+=(--mount-dir "$SESSION_DIR":/root/.local/share/opencode)
 
+# Build environment variables
+ENV_VARS=(-e MISTRAL_API_KEY -e SHELL_MODE="$SHELL_MODE" -e PORT="$PORT")
+if [ "$GITHUB_ACCESS" = true ]; then
+  ENV_VARS+=(-e GITHUB_API_KEY)
+fi
+
 exec msb run "$IMAGE" --name "$SANDBOX" --replace \
   "${MOUNT_ARGS[@]}" \
-  -e MISTRAL_API_KEY \
-  -e OPENCODE_CONFIG_CONTENT="{\"model\":\"mistral/mistral-small-latest\"}" \
+  "${ENV_VARS[@]}" \
+  -e OPENCODE_CONFIG_CONTENT="{"model":"mistral/mistral-small-latest"}" \
   -m 2G \
-  --entrypoint start \
-  --script start="
-    mkdir -p /opencode/workspace
-    cd /opencode/workspace
-    
-    # Copy OpenCode config if it exists in the mounted config directory
-    if [ -f /opencode/config/opencode-with-tools.json ]; then
-      cp /opencode/config/opencode-with-tools.json /opencode/
-    fi
-    
-    if [ "$SHELL_MODE" = true ]; then
-      # Shell mode - just start a shell
-      echo 'Starting shell mode...'
-      exec /bin/bash
-    else
-      # Normal mode - start OpenCode UI
-      export OPENCODE_PASSWORD='blaat'
-      export OPENCODE_SERVER_PASSWORD='blaat'
-      $OPENCODE serve --hostname 0.0.0.0 --port ${PORT} > /tmp/opencode-serve.log 2>&1 &
-      SERVER_PID=\$!
-
-      # wait until the log says it's listening (POSIX-safe)
-      i=0
-      until grep -q 'server listening on' /tmp/opencode-serve.log 2>/dev/null; do
-        kill -0 "\$SERVER_PID" 2>/dev/null || {
-          echo 'serve died:' >&2; cat /tmp/opencode-serve.log >&2; exit 1
-        }
-        i=\$((i+1))
-        [ \$i -gt 30 ] && { echo 'timeout waiting for serve' >&2; exit 1; }
-        sleep 1
-      done
-      echo 'server is up'
-      $OPENCODE --version
-
-      exec $OPENCODE --server "http://127.0.0.1:${PORT}"
-    fi
-  " \
   -p "$PORT:$PORT"

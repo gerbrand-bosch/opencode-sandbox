@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gnupg \
     bash \
     git \
+    jq \
     && rm -rf /var/lib/apt/lists/*
 
 # Install additional tools
@@ -31,6 +32,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install OpenCode using the official installation script
 RUN curl -fsSL https://opencode.ai/v2/install | bash
 
+# Create startup script
+RUN mkdir -p /usr/local/bin
+
+# Copy startup script
+COPY start-opencode.sh /usr/local/bin/start-opencode.sh
+RUN chmod +x /usr/local/bin/start-opencode.sh
 
 # Set environment variables for the tools
 ENV PDFTOTEXT_PATH=/usr/bin/pdftotext
@@ -40,5 +47,5 @@ ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr/4.00/tessdata
 # Set the working directory
 WORKDIR /app
 
-# Default command - will be overridden by the start-opencode.sh script
-CMD ["bash"]
+# Use the startup script as the default entrypoint
+CMD ["start-opencode.sh"]
