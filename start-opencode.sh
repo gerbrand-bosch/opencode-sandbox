@@ -10,6 +10,13 @@ if [ -f /opencode/config/opencode-with-tools.json ]; then
   cp /opencode/config/opencode-with-tools.json /opencode/
 fi
 
+# Make /opencode/config/opencode.jsonc discoverable by OpenCode v2
+# (it reads from /root/.config/opencode/ by default; create a symlink)
+mkdir -p /root/.config/opencode
+if [ -f /opencode/config/opencode.jsonc ] && [ ! -f /root/.config/opencode/opencode.jsonc ]; then
+  ln -s /opencode/config/opencode.jsonc /root/.config/opencode/opencode.jsonc
+fi
+
 # Check if we should start a shell or OpenCode UI
 if [ "${SHELL_MODE:-false}" = true ]; then
   # Shell mode - just start a shell

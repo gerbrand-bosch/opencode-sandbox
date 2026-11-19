@@ -15,6 +15,14 @@ SHELL_MODE=false
 CUSTOM_PORT=false
 OPENCODE="/root/.opencode/bin/opencode"
 
+# Network policy: by default msb allows public internet egress only and BLOCKS
+# the host group (host.microsandbox.internal). We need "host" so the sandbox can
+# reach the host-side read-only GitHub MCP server at host.microsandbox.internal:8082
+# (see GITHUB-MCP-SETUP.md). Stricter alternative — deny everything except public
+# internet, DNS, and host TCP 8082:
+#   NET_ARGS=(--net-default-egress deny --net-rule "allow@public,allow@host:tcp:8082,allow@dns")
+NET_ARGS=(--net "${MSB_NET:-public,host}")
+
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -90,13 +98,11 @@ MOUNT_ARGS+=(--mount-dir "$SESSION_DIR":/root/.local/share/opencode)
 
 # Build environment variables
 ENV_VARS=(-e MISTRAL_API_KEY -e SHELL_MODE="$SHELL_MODE" -e PORT="$PORT")
-if [ "$GITHUB_ACCESS" = true ]; then
-  ENV_VARS+=(-e GITHUB_API_KEY)
-fi
 
 exec msb run "$IMAGE" --name "$SANDBOX" --replace \
   "${MOUNT_ARGS[@]}" \
   "${ENV_VARS[@]}" \
+  "${NET_ARGS[@]}" \
   -e OPENCODE_CONFIG_CONTENT="{"model":"mistral/mistral-small-latest"}" \
   -m 2G \
   -p "$PORT:$PORT"
