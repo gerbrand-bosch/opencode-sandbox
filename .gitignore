@@ -1,0 +1,6 @@
+# Interchange tarball written by build-and-load-image.sh
+sandbox-pi.tar
+*.tar
+
+# Local overrides
+config.env

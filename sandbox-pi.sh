@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Start the pi-web sandbox container for the project in the current directory.
+#
+# Run this from the project you want the agent to work on: that directory is
+# bind-mounted at /workspace and is the agent's default working directory.
+set -euo pipefail
+
+IMAGE="${SANDBOX_IMAGE:-sandbox-pi:latest}"
+GUEST_PORT=30141
+PORT="$GUEST_PORT"
+# Loopback by default: the web UI is authenticated by a single shared password
+# over plain HTTP, and the agent inside has read-write access to your project.
+# Use --lan (or --bind ADDR) for deliberate network exposure.
+BIND="127.0.0.1"
+MEMORY="${SANDBOX_MEMORY:-2G}"
+NO_MOUNT=false
+PERSIST=true
+
+CONFIG_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sandbox-pi"
+ENVFILE="$CONFIG_DIR/config.env"
+STATE_DIR=""
+
+usage() {
+  cat <<'EOF'
+Usage: ./sandbox-pi.sh [options]
+
+Starts the pi-web container, mounting the current directory at /workspace.
+
+Options:
+  -p, --port PORT     Host port to publish (default: 30141)
+      --bind ADDR     Host address to publish on (default: 127.0.0.1)
+      --lan           Shorthand for --bind 0.0.0.0 (deliberate LAN exposure)
+  -n, --no-mount      Do not mount the current directory at /workspace
+      --state-dir DIR Persist the agent directory to DIR
+                      (default: ~/.local/share/sandbox-pi/agent/<project>)
+      --ephemeral     Do not persist the agent directory; state dies with the
+                      container (sessions, saved keys, project list)
+  -h, --help          Show this help
+
+Environment:
+  SANDBOX_IMAGE          Image to run (default: sandbox-pi:latest)
+  SANDBOX_MEMORY         Container memory limit (default: 2G)
+  SANDBOX_PUBLISH_SPEC   Override the publish spec entirely, e.g. "30141:30141"
+                         for msb builds that do not accept [ip:]host:guest
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -p | --port)
+    if [[ -n "${2:-}" && "$2" != -* ]]; then
+      PORT="$2"
+      shift 2
+    else
+      echo "Error: --port requires a port number" >&2
+      exit 1
+    fi
+    ;;
+  --bind)
+    if [[ -n "${2:-}" && "$2" != -* ]]; then
+      BIND="$2"
+      shift 2
+    else
+      echo "Error: --bind requires an address" >&2
+      exit 1
+    fi
+    ;;
+  --lan)
+    BIND="0.0.0.0"
+    shift
+    ;;
+  -n | --no-mount)
+    NO_MOUNT=true
+    shift
+    ;;
+  --state-dir)
+    if [[ -n "${2:-}" && "$2" != -* ]]; then
+      STATE_DIR="$2"
+      shift 2
+    else
+      echo "Error: --state-dir requires a directory" >&2
+      exit 1
+    fi
+    ;;
+  --ephemeral)
+    PERSIST=false
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Unknown argument: $1 (try --help)" >&2
+    exit 1
+    ;;
+  esac
+done
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+  echo "Error: Port must be a number between 1024 and 65535" >&2
+  exit 1
+fi
+
+for _cmd in msb; do
+  command -v "$_cmd" >/dev/null 2>&1 || {
+    echo "Error: $_cmd not found in PATH." >&2
+    exit 1
+  }
+done
+
+PROJECT_DIR="$(pwd)"
+PROJECT_NAME="$(basename "$PROJECT_DIR" | tr -c 'a-zA-Z0-9_.-' '-' | sed 's/-\+$//')"
+SANDBOX="sandbox-pi-$PROJECT_NAME"
+
+# --- config file -----------------------------------------------------------
+# Parsed, not sourced: this file holds credentials and is easy to leave
+# world-readable, so we never execute shell from it.
+[ -f "$ENVFILE" ] || {
+  echo "Create $ENVFILE with PI_WEB_PASSWORD (and optional model keys) first:" >&2
+  echo "  mkdir -p \"$CONFIG_DIR\"" >&2
+  echo "  umask 077 && printf 'PI_WEB_PASSWORD=%s\\n' \"\$(openssl rand -hex 16)\" > \"$ENVFILE\"" >&2
+  exit 1
+}
+
+_perms="$(stat -c '%a' "$ENVFILE" 2>/dev/null || echo '')"
+if [ -n "$_perms" ] && [ $((8#$_perms & 8#077)) -ne 0 ]; then
+  echo "Warning: $ENVFILE is accessible to other users (mode $_perms)." >&2
+  echo "         Run: chmod 600 \"$ENVFILE\"" >&2
+fi
+
+CONFIG_KEYS=()
+_lineno=0
+while IFS= read -r _line || [ -n "$_line" ]; do
+  _lineno=$((_lineno + 1))
+  _line="${_line#"${_line%%[![:space:]]*}"}" # trim leading whitespace
+  _line="${_line%"${_line##*[![:space:]]}"}" # trim trailing whitespace
+  case "$_line" in
+  '' | '#'*) continue ;;
+  esac
+  _line="${_line#export }"
+  _key="${_line%%=*}"
+  _val="${_line#*=}"
+  if [ "$_key" = "$_line" ] || ! [[ "$_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "Error: $ENVFILE:$_lineno is not KEY=VALUE; refusing to continue." >&2
+    echo "       (This file is parsed, not sourced, so shell syntax is not allowed.)" >&2
+    exit 1
+  fi
+  case "$_val" in
+  \"*\") _val="${_val%\"}"; _val="${_val#\"}" ;;
+  \'*\') _val="${_val%\'}"; _val="${_val#\'}" ;;
+  *) _val="${_val%%[[:space:]]#*}" ;;
+  esac
+  export "$_key=$_val"
+  CONFIG_KEYS+=("$_key")
+done <"$ENVFILE"
+
+: "${PI_WEB_PASSWORD:?PI_WEB_PASSWORD must be set in $ENVFILE}"
+
+# --- mounts ---------------------------------------------------------------
+MOUNT_ARGS=()
+if [ "$NO_MOUNT" = false ]; then
+  # Show the mount with the host's real uid/gid/mode (stat virtualization off),
+  # so the container user sees the same ownership it has on the host. Note this
+  # is mutually exclusive with the uid=/gid= mount options, so those must not be
+  # combined with it. The image's node user is built with the host's uid/gid.
+  MOUNT_ARGS+=(--mount-dir "$PROJECT_DIR:/workspace:rw,stat-virt=off")
+fi
+
+# pi and pi-web keep everything that should outlive the container in the agent
+# directory: sessions (grouped by working directory), settings.json, auth.json,
+# pi-web's project list, and the rg/fd binaries pi downloads on first use.
+if [ "$PERSIST" = true ]; then
+  [ -n "$STATE_DIR" ] || STATE_DIR="$CONFIG_DIR/agent/$PROJECT_NAME"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  MOUNT_ARGS+=(--mount-dir "$STATE_DIR:/home/node/.pi/agent:rw,stat-virt=off")
+fi
+
+# The host user should match the image user, or writes into /workspace fail.
+if [ "$(id -u)" != "1000" ]; then
+  echo "Warning: your uid is $(id -u) but images built without an explicit" >&2
+  echo "         --build-arg UID default to 1000. Rebuild with" >&2
+  echo "         ./build-and-load-image.sh to pass your ids through." >&2
+fi
+
+# --- credentials ----------------------------------------------------------
+# `-e NAME` (no value) copies the variable from this shell's environment, so key
+# values never appear on the container's command line. Forward every model key
+# found in the config file plus anything named in SANDBOX_PASSTHROUGH.
+ENV_VARS=(
+  -e PI_WEB_HOSTNAME="0.0.0.0"
+  -e PI_WEB_NO_OPEN="1"
+  -e PI_WEB_PASSWORD
+)
+_forwarded=0
+for _k in "${CONFIG_KEYS[@]}"; do
+  case "$_k" in
+  PI_WEB_PASSWORD | SANDBOX_PASSTHROUGH | PI_WEB_HOSTNAME | PI_WEB_NO_OPEN) continue ;;
+  *_API_KEY | *_TOKEN | *_API_BASE | *_BASE_URL) ;;
+  # pi-web's own tunables (allowed hosts, frame ancestors, idle timeout, ...)
+  # are forwarded when set in the config file; the three the script controls
+  # below are already excluded.
+  PI_WEB_*) ;;
+  *)
+    # shellcheck disable=SC2086
+    case " ${SANDBOX_PASSTHROUGH:-} " in
+    *" $_k "*) ;;
+    *) continue ;;
+    esac
+    ;;
+  esac
+  ENV_VARS+=(-e "$_k")
+  _forwarded=$((_forwarded + 1))
+done
+if [ "$_forwarded" -eq 0 ]; then
+  echo "Note: no model credentials found in $ENVFILE (e.g. MISTRAL_API_KEY);" >&2
+  echo "      pi-web will start but have no usable model until one is set." >&2
+fi
+
+# --- network exposure -----------------------------------------------------
+if [ "$BIND" != "127.0.0.1" ] && [ "$BIND" != "::1" ] && [ "$BIND" != "localhost" ]; then
+  cat >&2 <<EOF
+
+==============================================================================
+ LAN exposure requested: publishing on $BIND:$PORT
+==============================================================================
+ pi-web has no TLS. Authentication is the single PI_WEB_PASSWORD shared
+ secret, sent in the clear over HTTP on every request. Anyone who can reach
+ this port can drive an agent that has read-write access to:
+
+     $PROJECT_DIR
+
+ Only do this on a network you trust. Prefer a tunnel instead:
+
+     ssh -L $PORT:127.0.0.1:$PORT <host>
+
+ Reaching the UI by hostname rather than IP also requires that name in
+ PI_WEB_ALLOWED_HOSTS (comma-separated), or requests are refused as
+ untrusted:
+     PI_WEB_ALLOWED_HOSTS=pi.lan
+==============================================================================
+EOF
+fi
+
+PUBLISH_SPEC="${SANDBOX_PUBLISH_SPEC:-$BIND:$PORT:$GUEST_PORT}"
+
+echo "Sandbox:  $SANDBOX"
+echo "Project:  ${PROJECT_DIR} -> /workspace"
+if [ "$PERSIST" = true ]; then
+  echo "State:    ${STATE_DIR} -> /home/node/.pi/agent"
+else
+  echo "State:    ephemeral (container only)"
+fi
+echo "UI:       http://127.0.0.1:${PORT} (published on ${BIND})"
+echo
+
+exec msb run "$IMAGE" --name "$SANDBOX" --replace \
+  ${MOUNT_ARGS[@]+"${MOUNT_ARGS[@]}"} \
+  "${ENV_VARS[@]}" \
+  -m "$MEMORY" \
+  -p "$PUBLISH_SPEC"

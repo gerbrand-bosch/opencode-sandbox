@@ -1,153 +1,114 @@
-# OpenCode with Additional Tools - Microsandbox Edition
+# pi-web Sandbox
 
-This setup extends the base OpenCode image with additional tools like `pdftotext`, ImageMagick, Tesseract OCR, and more, using **microsandbox** instead of Docker Compose.
+This directory contains a **pi-web-only** microsandbox image that runs the **pi-web** web UI and the **pi CLI** inside a microsandbox container.
 
-## Features Added
+## What’s inside
 
-- **pdftotext**: Extract text from PDF files
-- **ImageMagick**: Image processing and conversion
-- **Ghostscript**: Advanced PDF processing
-- **Tesseract OCR**: Optical Character Recognition
-- **FFmpeg**: Video and audio processing
-- **LibreOffice**: Document conversion
-- **Pandoc**: Universal document converter
+- pi-web server (port 30141)
+- pi CLI (`@earendil-works/pi-coding-agent`)
+- Project directory mounted at `/workspace` (read-write)
 
-## Quick Start
+## How to use (on a system with msb/Podman/Docker)
 
-### 1. Build and load the custom image
+### 1. Build the image
 
 ```bash
-# Make the build script executable
+cd /opencode/workspace/source/sandbox-pi
 chmod +x build-and-load-image.sh
-
-# Build the image and load it into microsandbox
 ./build-and-load-image.sh
 ```
 
-### 2. Start OpenCode
+This will:
+- Build a custom image named `sandbox-pi:latest`
+- Load it into microsandbox as `sandbox-pi:latest`
+
+### 2. Start the container
 
 ```bash
-# Start the main OpenCode container (default port: 50000 for web)
-./start-opencode.sh
-
-# Custom port
-./start-opencode.sh --port 3000
-
-# Shell mode (for debugging/advanced usage)
-./start-opencode.sh --shell
+./sandbox-pi.sh
 ```
 
-### 3. Access OpenCode
+This will start pi-web on port 30141 inside the container.
 
-- Web interface: http://localhost:50000 (or your custom port)
+### 3. Access the web UI
 
-## Usage Examples
+Open your browser to:
 
-### Extract text from PDF
+- http://127.0.0.1:30141
+
+### 4. Configure a model
+
+Add your model API keys to the host-side config file (`~/.local/share/sandbox-pi/config.env`):
 
 ```bash
-# Once the container is running, you can use pdftotext inside it:
-msb exec opencode pdftotext /app/data/input.pdf /app/data/output.txt
+MISTRAL_API_KEY=your-key-here
 ```
 
-### Convert images
+`sandbox-pi.sh` sources that file and forwards any recognised key variables into the
+container. pi resolves a provider's credentials from its environment variable
+(`MISTRAL_API_KEY` for Mistral, `OPENROUTER_API_KEY` for OpenRouter, and so on), so
+the key appears in pi-web without being baked into the image or committed.
+Recognised variables: `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`.
 
-```bash
-# Use ImageMagick's convert command
-msb exec opencode convert input.jpg output.png
-```
+- `PI_WEB_PASSWORD` must also be set in that file; the script refuses to start without it.
+- The agent directory is created inside the container at `/home/node/.pi/agent`; it is **not** mounted to the host by default.
 
-### Perform OCR on an image
+### 5. Start a new session in pi-web
 
-```bash
-# Use Tesseract OCR
-msb exec opencode tesseract input.png output -l eng
-```
-
-## Persistent Storage
-
-- `./data`: Stores all persistent data
-- `./config`: Stores configuration files
-
-## Updating
-
-To update to a newer version:
-
-```bash
-# Rebuild and reload the image
-./build-and-load-image.sh
-
-# Restart your containers
-msb stop opencode
-./start-opencode.sh
-```
-
-## Security Notes
-
-- The containers run with elevated privileges (`SYS_ADMIN` capability) required for some PDF operations
-- AppArmor is disabled for better compatibility
-- Consider setting strong passwords and API keys
-- For production, use proper security measures and network isolation
-
-## Troubleshooting
-
-### Common issues
-
-1. **PDF processing fails**: Ensure the container has proper permissions to access the files
-2. **Memory issues**: Increase Docker's memory allocation if processing large files
-3. **Missing fonts**: Install additional fonts by extending the Dockerfile
-
-### View logs
-
-```bash
-# View all logs
-msb logs opencode
-```
-
-### Shell access
-
-```bash
-# Access the container shell
-msb exec -it opencode sh
-```
-
-
+- In pi-web, click **New Session** and start chatting with the agent.
+- The agent can edit files in the mounted `/workspace` directory.
 
 ## Customization
 
-To add more tools or customize the setup:
+### Bind-mount a specific project
 
-1. Edit the `Dockerfile` to add additional packages
-2. Rebuild and reload: `./BUILD_AND_LOAD_IMAGE.sh`
-3. Restart your containers as needed
+By default, the project directory is mounted at `/workspace` inside the container.
 
-## Command Reference
-
-### Basic microsandbox commands
+To bind-mount a specific project, edit `sandbox-pi.sh` and change:
 
 ```bash
-# List running containers
-msb ps
-
-# Stop a container
-msb stop opencode
-
-# Start a container
-msb start opencode
-
-# View logs
-msb logs opencode
-
-# Shell access
-msb exec -it opencode sh
+WORKSPACE_DIR="$PROJECT_DIR/workspace-pi-web"
 ```
 
-## License
+to:
 
-This setup is provided as-is. The base OpenCode image follows its own licensing terms.
+```bash
+WORKSPACE_DIR="/path/to/your/project"
+```
 
----
+### Use a named volume for persistence (optional)
 
-For more information about OpenCode, visit: https://github.com/anomalyco/opencode
+Currently, the agent directory is created inside the container and is **not** persisted to the host.
 
-For more information about microsandbox, check the microsandbox documentation.
+To persist it, edit `sandbox-pi.sh` and add:
+
+```bash
+MOUNT_ARGS+=(--mount-dir "$HOME/.local/share/pi-web/agent:/home/node/.pi/agent:rw")
+```
+
+Or use a named volume:
+
+```bash
+MOUNT_ARGS+=(--mount-volume pi-agent-data:/home/node/.pi/agent:rw)
+```
+
+## Troubleshooting
+
+### pi-web doesn’t start
+
+- Check the container logs:
+  ```bash
+  msb logs sandbox-pi
+  ```
+- Ensure Node.js 22 is installed in the image (see Dockerfile).
+
+### Port 30141 is already in use
+
+- Change `PI_WEB_PORT` in the Dockerfile or override it at runtime.
+
+## Files
+
+- `Dockerfile`: Installs Node.js 22, pi CLI, and pi-web.
+- `sandbox-pi.sh`: Starts the container and mounts `/workspace`.
+- `build-and-load-image.sh`: Builds and loads the image into microsandbox.
