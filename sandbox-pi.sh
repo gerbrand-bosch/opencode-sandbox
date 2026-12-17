@@ -7,7 +7,7 @@ set -euo pipefail
 
 IMAGE="${SANDBOX_IMAGE:-sandbox-pi:latest}"
 GUEST_PORT=30141
-PORT="$GUEST_PORT"
+PORT="" # derived from the project path below unless -p/--port is given
 # Loopback by default: the web UI is authenticated by a single shared password
 # over plain HTTP, and the agent inside has read-write access to your project.
 # Use --lan (or --bind ADDR) for deliberate network exposure.
@@ -27,12 +27,14 @@ Usage: ./sandbox-pi.sh [options]
 Starts the pi-web container, mounting the current directory at /workspace.
 
 Options:
-  -p, --port PORT     Host port to publish (default: 30141)
+  -p, --port PORT     Host port to publish
+                      (default: 30000 + hash(project path) % 1000)
       --bind ADDR     Host address to publish on (default: 127.0.0.1)
       --lan           Shorthand for --bind 0.0.0.0 (deliberate LAN exposure)
   -n, --no-mount      Do not mount the current directory at /workspace
       --state-dir DIR Persist the agent directory to DIR
-                      (default: ~/.local/share/sandbox-pi/agent/<project>)
+                      (default: ~/.local/share/sandbox-pi/agent/<basename>-<hash>,
+                      keyed on the absolute project path)
       --ephemeral     Do not persist the agent directory; state dies with the
                       container (sessions, saved keys, project list)
   -h, --help          Show this help
@@ -97,11 +99,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
-  echo "Error: Port must be a number between 1024 and 65535" >&2
-  exit 1
-fi
-
 for _cmd in msb; do
   command -v "$_cmd" >/dev/null 2>&1 || {
     echo "Error: $_cmd not found in PATH." >&2
@@ -109,9 +106,33 @@ for _cmd in msb; do
   }
 done
 
-PROJECT_DIR="$(pwd)"
+PROJECT_DIR="$(pwd -P)"
 PROJECT_NAME="$(basename "$PROJECT_DIR" | tr -c 'a-zA-Z0-9_.-' '-' | sed 's/-\+$//')"
-SANDBOX="sandbox-pi-$PROJECT_NAME"
+
+# Key on the absolute path, not just the basename: ~/work/api and ~/oss/api
+# would otherwise share one agent dir, so their sessions would land in the same
+# --workspace-- folder and silently mix. The key is stable across runs, so
+# calling the script again from the same directory remounts its own sessions
+# and pi-web can resume them.
+if command -v sha1sum >/dev/null 2>&1; then
+  _sha1=(sha1sum)
+else
+  _sha1=(shasum -a 1)
+fi
+PROJECT_KEY="$(printf '%s' "$PROJECT_DIR" | "${_sha1[@]}" | cut -c1-8)"
+STATE_NAME="${PROJECT_NAME:-project}-$PROJECT_KEY"
+SANDBOX="sandbox-pi-$STATE_NAME"
+
+# Host port derived from the project key so sandboxes started from different
+# projects do not collide, while staying reproducible per project. 30000-30999
+# sits below Linux's 32768+ ephemeral range, so it cannot clash with client
+# ports. The container keeps listening on GUEST_PORT either way.
+[ -n "$PORT" ] || PORT=$((30000 + 16#$PROJECT_KEY % 1000))
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+  echo "Error: Port must be a number between 1024 and 65535" >&2
+  exit 1
+fi
 
 # --- config file -----------------------------------------------------------
 # Parsed, not sourced: this file holds credentials and is easy to leave
@@ -171,7 +192,7 @@ fi
 # directory: sessions (grouped by working directory), settings.json, auth.json,
 # pi-web's project list, and the rg/fd binaries pi downloads on first use.
 if [ "$PERSIST" = true ]; then
-  [ -n "$STATE_DIR" ] || STATE_DIR="$CONFIG_DIR/agent/$PROJECT_NAME"
+  [ -n "$STATE_DIR" ] || STATE_DIR="$CONFIG_DIR/agent/$STATE_NAME"
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
   MOUNT_ARGS+=(--mount-dir "$STATE_DIR:/home/node/.pi/agent:rw,stat-virt=off")
