@@ -206,6 +206,16 @@ The script `./build-and-load-image.sh` sends your uid and gid to the build.
 The mounts use `stat-virt=off`. Therefore the container sees the real owner of a
 file.
 
+On macOS the script does not use `stat-virt=off`. Docker Desktop reaches the host
+directory through a VM filesystem, which maps ownership itself and has no
+`stat-virt` option. The mounts then use `rw` only. If writes still fail on
+macOS, compare the ids shown in the container with your own:
+
+```bash
+msb exec <container> id                 # uid/gid inside
+ls -ln     # uid/gid on the host
+```
+
 ### The sandbox uses the wrong directory
 
 The script uses `pwd -P`. Change to the project root before you start the script.

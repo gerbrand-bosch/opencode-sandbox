@@ -179,13 +179,23 @@ done <"$ENVFILE"
 : "${PI_WEB_PASSWORD:?PI_WEB_PASSWORD must be set in $ENVFILE}"
 
 # --- mounts ---------------------------------------------------------------
+# stat-virt=off makes the container see the host's real uid/gid/mode instead of
+# a virtual 1000:1000 owned tree, so the image user (built with the host ids)
+# owns what it writes. Note it is mutually exclusive with the uid=/gid= mount
+# options, so those must not be combined with it.
+#
+# Docker Desktop for macOS has no native bind mounts: the host directory is
+# reached through a VM filesystem that maps ownership itself. stat-virt is not
+# a supported option there (the flag is either rejected or silently meaning
+# something else), so it is dropped on Darwin and the VM's mapping is used.
+MOUNT_OPTS="rw"
+if [ "$(uname -s)" != "Darwin" ]; then
+  MOUNT_OPTS="rw,stat-virt=off"
+fi
+
 MOUNT_ARGS=()
 if [ "$NO_MOUNT" = false ]; then
-  # Show the mount with the host's real uid/gid/mode (stat virtualization off),
-  # so the container user sees the same ownership it has on the host. Note this
-  # is mutually exclusive with the uid=/gid= mount options, so those must not be
-  # combined with it. The image's node user is built with the host's uid/gid.
-  MOUNT_ARGS+=(--mount-dir "$PROJECT_DIR:/workspace:rw,stat-virt=off")
+  MOUNT_ARGS+=(--mount-dir "$PROJECT_DIR:/workspace:$MOUNT_OPTS")
 fi
 
 # pi and pi-web keep everything that should outlive the container in the agent
@@ -195,7 +205,7 @@ if [ "$PERSIST" = true ]; then
   [ -n "$STATE_DIR" ] || STATE_DIR="$CONFIG_DIR/agent/$STATE_NAME"
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
-  MOUNT_ARGS+=(--mount-dir "$STATE_DIR:/home/node/.pi/agent:rw,stat-virt=off")
+  MOUNT_ARGS+=(--mount-dir "$STATE_DIR:/home/node/.pi/agent:$MOUNT_OPTS")
 fi
 
 # The host user should match the image user, or writes into /workspace fail.

@@ -20,8 +20,6 @@ trap cleanup EXIT
 # mounts (the run script mounts with stat-virt=off, so ownership must match).
 echo "=== Building image (uid=$(id -u) gid=$(id -g)) ==="
 docker build \
-  --build-arg UID="$(id -u)" \
-  --build-arg GID="$(id -g)" \
   -t "$IMAGE" \
   "$SCRIPT_DIR"
 
