@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libreoffice \
     pandoc \
+    python3-pip \
     fonts-liberation \
     fonts-noto \
     fonts-noto-color-emoji \
@@ -36,6 +37,10 @@ RUN mkdir -p /usr/local/share/keyrings && \
     apt-get update && apt-get install -y --no-install-recommends nodejs && \
     rm -rf /var/lib/apt/lists/*
 
+# Install Python packages for PDF processing (pdfplumber)
+# Using --break-system-packages since Debian 12 enforces PEP 668
+RUN pip3 install --break-system-packages --no-cache-dir pdfplumber
+
 # Create a non-root user and the directories it needs to own.
 #
 # UID/GID are build args so the container user matches the host user. The
@@ -49,7 +54,7 @@ ARG UID=1000
 ARG GID=1000
 RUN groupadd -g "$GID" node \
     && useradd -m -u "$UID" -g "$GID" -s /bin/bash node \
-    && mkdir -p /home/node/.pi/agent /workspace /home/node/.npm-global /home/node/pi-cwd \
+    && mkdir -p /home/node/.pi/agent/sessions /home/node/.pi/agent/skills /workspace /home/node/.npm-global /home/node/pi-cwd \
     && chown -R node:node /home/node /workspace
 
 # Install pi CLI and pi-web globally as the node user, into a prefix node owns.
@@ -67,6 +72,10 @@ ENV PI_WEB_HOSTNAME=0.0.0.0 \
     PI_WEB_NO_OPEN=1 \
     PI_CODING_AGENT_DIR=/home/node/.pi/agent \
     HOME=/home/node
+
+# The agent directory lives in the image. Only sessions and skills are mounted
+# from the host at run time, so this file remains visible in every session.
+COPY --chown=node:node sandbox-APPEND_SYSTEM.md /home/node/.pi/agent/APPEND_SYSTEM.md
 
 # Entrypoint fills in pi-web's default-directory path before starting it.
 COPY --chown=node:node entrypoint.sh /usr/local/bin/sandbox-pi-entrypoint.sh

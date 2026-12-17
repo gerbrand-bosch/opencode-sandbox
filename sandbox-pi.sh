@@ -19,6 +19,7 @@ PERSIST=true
 CONFIG_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sandbox-pi"
 ENVFILE="$CONFIG_DIR/config.env"
 STATE_DIR=""
+SKILLS_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -32,11 +33,12 @@ Options:
       --bind ADDR     Host address to publish on (default: 127.0.0.1)
       --lan           Shorthand for --bind 0.0.0.0 (deliberate LAN exposure)
   -n, --no-mount      Do not mount the current directory at /workspace
-      --state-dir DIR Persist the agent directory to DIR
+      --state-dir DIR Persist sessions to DIR/sessions
                       (default: ~/.local/share/sandbox-pi/agent/<basename>-<hash>,
                       keyed on the absolute project path)
-      --ephemeral     Do not persist the agent directory; state dies with the
-                      container (sessions, saved keys, project list)
+      --skills-dir DIR  Skills directory to mount read-only
+                      (default: ~/ai/skills)
+      --ephemeral     Do not persist sessions; data dies with the container
   -h, --help          Show this help
 
 Environment:
@@ -44,6 +46,7 @@ Environment:
   SANDBOX_MEMORY         Container memory limit (default: 2G)
   SANDBOX_PUBLISH_SPEC   Override the publish spec entirely, e.g. "30141:30141"
                          for msb builds that do not accept [ip:]host:guest
+  SANDBOX_SKILLS_DIR     Host skills directory (default: ~/ai/skills)
 EOF
 }
 
@@ -81,6 +84,15 @@ while [[ $# -gt 0 ]]; do
       shift 2
     else
       echo "Error: --state-dir requires a directory" >&2
+      exit 1
+    fi
+    ;;
+  --skills-dir)
+    if [[ -n "${2:-}" && "$2" != -* ]]; then
+      SKILLS_DIR="$2"
+      shift 2
+    else
+      echo "Error: --skills-dir requires a directory" >&2
       exit 1
     fi
     ;;
@@ -178,6 +190,21 @@ done <"$ENVFILE"
 
 : "${PI_WEB_PASSWORD:?PI_WEB_PASSWORD must be set in $ENVFILE}"
 
+# --- skills ---------------------------------------------------------------
+# Skills are host-managed, so validate the source before handing it to msb. A
+# missing bind source can otherwise become an empty root-owned directory.
+[ -n "$SKILLS_DIR" ] || SKILLS_DIR="${SANDBOX_SKILLS_DIR:-$HOME/ai/skills}"
+case "$SKILLS_DIR" in
+"~") SKILLS_DIR="$HOME" ;;
+"~/"*) SKILLS_DIR="$HOME/${SKILLS_DIR#\~/}" ;;
+esac
+if [ ! -d "$SKILLS_DIR" ]; then
+  echo "Error: skills directory not found: $SKILLS_DIR" >&2
+  echo "       Create it, or set SANDBOX_SKILLS_DIR or --skills-dir." >&2
+  exit 1
+fi
+SKILLS_DIR="$(cd "$SKILLS_DIR" && pwd -P)"
+
 # --- mounts ---------------------------------------------------------------
 # stat-virt=off makes the container see the host's real uid/gid/mode instead of
 # a virtual 1000:1000 owned tree, so the image user (built with the host ids)
@@ -189,8 +216,10 @@ done <"$ENVFILE"
 # a supported option there (the flag is either rejected or silently meaning
 # something else), so it is dropped on Darwin and the VM's mapping is used.
 MOUNT_OPTS="rw"
+RO_MOUNT_OPTS="ro"
 if [ "$(uname -s)" != "Darwin" ]; then
   MOUNT_OPTS="rw,stat-virt=off"
+  RO_MOUNT_OPTS="ro,stat-virt=off"
 fi
 
 MOUNT_ARGS=()
@@ -198,15 +227,20 @@ if [ "$NO_MOUNT" = false ]; then
   MOUNT_ARGS+=(--mount-dir "$PROJECT_DIR:/workspace:$MOUNT_OPTS")
 fi
 
-# pi and pi-web keep everything that should outlive the container in the agent
-# directory: sessions (grouped by working directory), settings.json, auth.json,
-# pi-web's project list, and the rg/fd binaries pi downloads on first use.
+# Only sessions survive the container. The rest of the agent directory is part
+# of the image (including APPEND_SYSTEM.md) and is reset on start.
+SESSION_DIR=""
 if [ "$PERSIST" = true ]; then
   [ -n "$STATE_DIR" ] || STATE_DIR="$CONFIG_DIR/agent/$STATE_NAME"
-  mkdir -p "$STATE_DIR"
-  chmod 700 "$STATE_DIR"
-  MOUNT_ARGS+=(--mount-dir "$STATE_DIR:/home/node/.pi/agent:$MOUNT_OPTS")
+  mkdir -p "$STATE_DIR/sessions"
+  STATE_DIR="$(cd "$STATE_DIR" && pwd -P)"
+  SESSION_DIR="$STATE_DIR/sessions"
+  chmod 700 "$STATE_DIR" "$SESSION_DIR"
+  MOUNT_ARGS+=(--mount-dir "$SESSION_DIR:/home/node/.pi/agent/sessions:$MOUNT_OPTS")
 fi
+
+# Skills are managed on the host and mounted read-only for every sandbox.
+MOUNT_ARGS+=(--mount-dir "$SKILLS_DIR:/home/node/.pi/agent/skills:$RO_MOUNT_OPTS")
 
 # The host user should match the image user, or writes into /workspace fail.
 if [ "$(id -u)" != "1000" ]; then
@@ -279,10 +313,11 @@ PUBLISH_SPEC="${SANDBOX_PUBLISH_SPEC:-$BIND:$PORT:$GUEST_PORT}"
 echo "Sandbox:  $SANDBOX"
 echo "Project:  ${PROJECT_DIR} -> /workspace"
 if [ "$PERSIST" = true ]; then
-  echo "State:    ${STATE_DIR} -> /home/node/.pi/agent"
+  echo "Sessions: ${SESSION_DIR} -> /home/node/.pi/agent/sessions"
 else
-  echo "State:    ephemeral (container only)"
+  echo "Sessions: ephemeral (container only)"
 fi
+echo "Skills:   ${SKILLS_DIR} -> /home/node/.pi/agent/skills (read-only)"
 echo "UI:       http://127.0.0.1:${PORT} (published on ${BIND})"
 echo
 
